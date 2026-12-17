@@ -18,6 +18,7 @@
 #include "esp_hf_client_api.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -32,17 +33,22 @@ static const char *TAG = "RETRO_HFP";
 #define MIC_ADC_UNIT            ADC_UNIT_1
 #define MIC_ADC_CHANNEL         ADC_CHANNEL_6          /* GPIO 34 (input-only) */
 #define MIC_ADC_SAMPLE_HZ       32000                  /* >= 20 kHz ESP32 min; 4x CVSD, 2x mSBC */
-#define ADC_FRAME_BYTES         256                    /* 128 samples * 2 bytes = 4 ms @ 32 kHz */
-#define ADC_STORE_BYTES         1024
+#define ADC_FRAME_BYTES         128                    /* 64 samples * 2 bytes = 2 ms @ 32 kHz */
+#define ADC_STORE_BYTES         512                    /* 8 ms max DMA backlog */
 
 #define SPK_DAC_CHAN            DAC_CHAN_0             /* GPIO 25 */
 #define GPTIMER_RES_HZ          2000000                /* Exact 8 kHz (250) & 16 kHz (125) */
 
-#define SPK_RING_SIZE           4096                   /* Power of 2 */
+#define SPK_RING_SIZE           2048                   /* Power of 2 */
 #define SPK_RING_MASK           (SPK_RING_SIZE - 1)
-#define MIC_RING_SIZE           4096                   /* Power of 2 */
+#define MIC_RING_SIZE           2048                   /* Power of 2 */
 #define MIC_RING_MASK           (MIC_RING_SIZE - 1)
-#define MAX_AUDIO_LATENCY_MS    60                     /* Keeps call audio responsive */
+
+/* Tight low-latency targets (consumer-only trimming, zero dual-core race) */
+#define MIC_TARGET_MS           15                     /* ~2 SCO frames (7.5 ms each) */
+#define MIC_MAX_MS              25                     /* Trim back to MIC_TARGET_MS if exceeded */
+#define SPK_TARGET_MS           15
+#define SPK_MAX_MS              30
 
 #define DC_BLOCK_R              0.985f                 /* Fixed HPF: ~19 Hz @ 8k, ~38 Hz @ 16k */
 #define DEFAULT_MIC_GAIN        16                     /* Fixed multiplier (no AGC) */
@@ -51,7 +57,8 @@ static const char *TAG = "RETRO_HFP";
 #define NVS_NAMESPACE           "hfp_cfg"
 #define NVS_KEY_PEER_BDA        "peer_bda"
 
-/* ---------------------- Lock-free SPSC Ring Buffers --------------------- */
+/* ---------------------- True Single-Writer SPSC Rings ------------------- */
+/* Producer ONLY writes *_head. Consumer ONLY writes *_tail. */
 static uint8_t s_spk_ring[SPK_RING_SIZE];
 static volatile uint32_t s_spk_head = 0;
 static volatile uint32_t s_spk_tail = 0;
@@ -70,9 +77,11 @@ static int8_t s_sine_lut[256]; /* Kept in DRAM (.bss) for ISR safety */
 static volatile bool s_sco_active = false;
 static volatile uint32_t s_sample_rate = 8000;
 static volatile uint32_t s_mic_decim = 4;              /* 32000 / 8000 = 4 */
+static volatile uint32_t s_spk_target_samples = 120;   /* Updated when rate changes */
+static volatile uint32_t s_spk_max_samples = 240;
 
 static volatile int32_t s_adc_mid = 2048;              /* Updated on startup calibration */
-static volatile int32_t s_mic_gain = DEFAULT_MIC_GAIN; /* Fixed integer gain */
+static volatile int32_t s_mic_gain = DEFAULT_MIC_GAIN; /* Fixed integer gain (no AGC) */
 static volatile int32_t s_spk_vol = DEFAULT_SPK_VOL;   /* 0..15 */
 
 static volatile bool s_test_tone_active = false;
@@ -86,6 +95,16 @@ static volatile uint32_t s_ring_cadence_tick = 0;
 
 static volatile uint32_t s_phase_a = 0;
 static volatile uint32_t s_phase_b = 0;
+
+/* Live diagnostic counters (visible via 'status') */
+static volatile uint32_t s_adc_measured_hz = 0;
+static volatile uint32_t s_sco_rx_pkts = 0;
+static volatile uint32_t s_sco_tx_pkts = 0;
+static volatile uint32_t s_sco_last_tx_len = 0;
+static volatile uint32_t s_mic_trims = 0;
+static volatile uint32_t s_mic_underruns = 0;
+static volatile uint32_t s_spk_trims = 0;
+static volatile int16_t s_last_mic_sample = 0;
 
 /* Mic live monitor stats (for Serial 'mic' command) */
 static volatile bool s_mic_mon_active = false;
@@ -101,16 +120,6 @@ static volatile bool s_has_peer_bda = false;
 static esp_bd_addr_t s_peer_bda = {0};
 
 /* ---------------------- Ring Buffer Inline Helpers ---------------------- */
-static inline void spk_ring_reset(void) {
-    __atomic_store_n(&s_spk_tail, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_spk_head, 0, __ATOMIC_RELEASE);
-}
-
-static inline void mic_ring_reset(void) {
-    __atomic_store_n(&s_mic_tail, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_mic_head, 0, __ATOMIC_RELEASE);
-}
-
 static inline uint32_t spk_ring_used(void) {
     uint32_t h = __atomic_load_n(&s_spk_head, __ATOMIC_ACQUIRE);
     uint32_t t = __atomic_load_n(&s_spk_tail, __ATOMIC_ACQUIRE);
@@ -214,12 +223,24 @@ static bool IRAM_ATTR dac_timer_on_alarm_cb(gptimer_handle_t timer,
         }
         s_ring_cadence_tick = t;
     } else if (s_sco_active) {
-        uint32_t tail = __atomic_load_n(&s_spk_tail, __ATOMIC_RELAXED);
         uint32_t head = __atomic_load_n(&s_spk_head, __ATOMIC_ACQUIRE);
+        uint32_t tail = __atomic_load_n(&s_spk_tail, __ATOMIC_RELAXED);
+        uint32_t used = (head - tail) & SPK_RING_MASK;
+
+        /* Consumer-only latency trim (lock-free safe) */
+        if (used > s_spk_max_samples) {
+            tail = (head - s_spk_target_samples) & SPK_RING_MASK;
+            s_spk_trims++;
+        }
+
         if (tail != head) {
             out = s_spk_ring[tail];
             __atomic_store_n(&s_spk_tail, (tail + 1) & SPK_RING_MASK, __ATOMIC_RELEASE);
         }
+    } else {
+        /* When SCO is idle, keep tail caught up to head without racing producer */
+        uint32_t head = __atomic_load_n(&s_spk_head, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&s_spk_tail, head, __ATOMIC_RELEASE);
     }
 
     dac_oneshot_output_voltage(s_dac_handle, out);
@@ -237,10 +258,9 @@ static void audio_set_sample_rate(uint32_t rate_hz) {
     }
     s_sample_rate = rate_hz;
     s_mic_decim = MIC_ADC_SAMPLE_HZ / rate_hz; /* Exact: 4 for 8k, 2 for 16k */
+    s_spk_target_samples = (rate_hz * SPK_TARGET_MS) / 1000;
+    s_spk_max_samples = (rate_hz * SPK_MAX_MS) / 1000;
     update_tone_increments(rate_hz);
-
-    spk_ring_reset();
-    mic_ring_reset();
 
     if (s_dac_timer != NULL) {
         gptimer_stop(s_dac_timer);
@@ -329,9 +349,16 @@ static void adc_mic_task(void *arg) {
     float dc_prev_x = 0.0f;
     float dc_prev_y = 0.0f;
 
+    /* Measure actual ADC hardware sampling rate every 1 second */
+    int64_t rate_t0 = esp_timer_get_time();
+    uint32_t rate_samples = 0;
+
     while (1) {
-        esp_err_t err = adc_continuous_read(s_adc_handle, raw_buf, sizeof(raw_buf), &out_len, 50);
-        if (err != ESP_OK) {
+        esp_err_t err = adc_continuous_read(s_adc_handle, raw_buf, sizeof(raw_buf), &out_len, 20);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            continue;
+        }
+        if (out_len == 0) {
             continue;
         }
 
@@ -341,6 +368,7 @@ static void adc_mic_task(void *arg) {
                 continue;
             }
             int32_t sample = (int32_t)p->type1.data;
+            rate_samples++;
 
             /* Live monitor accumulation for 'mic' bench command */
             if (s_mic_mon_active) {
@@ -392,6 +420,7 @@ static void adc_mic_task(void *arg) {
             int32_t scaled = (int32_t)(y * (float)s_mic_gain);
             int16_t pcm_out = soft_clip_i16(scaled);
 
+            /* Producer-only write to s_mic_head (never touches s_mic_tail) */
             uint32_t head = __atomic_load_n(&s_mic_head, __ATOMIC_RELAXED);
             uint32_t tail = __atomic_load_n(&s_mic_tail, __ATOMIC_ACQUIRE);
             uint32_t next = (head + 1) & MIC_RING_MASK;
@@ -399,13 +428,13 @@ static void adc_mic_task(void *arg) {
                 s_mic_ring[head] = pcm_out;
                 __atomic_store_n(&s_mic_head, next, __ATOMIC_RELEASE);
             }
+        }
 
-            /* Trim oldest samples if TX backlog exceeds latency cap */
-            uint32_t max_queued = (s_sample_rate * MAX_AUDIO_LATENCY_MS) / 1000;
-            while (mic_ring_used() > max_queued) {
-                uint32_t t = __atomic_load_n(&s_mic_tail, __ATOMIC_RELAXED);
-                __atomic_store_n(&s_mic_tail, (t + 1) & MIC_RING_MASK, __ATOMIC_RELEASE);
-            }
+        int64_t now = esp_timer_get_time();
+        if (now - rate_t0 >= 1000000) {
+            s_adc_measured_hz = (uint32_t)(((uint64_t)rate_samples * 1000000ULL) / (uint64_t)(now - rate_t0));
+            rate_samples = 0;
+            rate_t0 = now;
         }
     }
 }
@@ -416,8 +445,13 @@ static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
         return;
     }
 
+    s_sco_rx_pkts++;
     int32_t vol = s_spk_vol;
     uint32_t samples = len / 2;
+
+    /* Producer-only write to s_spk_head (never touches s_spk_tail) */
+    uint32_t head = __atomic_load_n(&s_spk_head, __ATOMIC_RELAXED);
+    uint32_t tail = __atomic_load_n(&s_spk_tail, __ATOMIC_ACQUIRE);
 
     for (uint32_t i = 0; i < samples; i++) {
         int16_t s = (int16_t)((uint16_t)buf[i * 2] | ((uint16_t)buf[i * 2 + 1] << 8));
@@ -425,41 +459,64 @@ static void bt_hf_incoming_cb(const uint8_t *buf, uint32_t len) {
         int16_t limited = soft_clip_i16(scaled);
         uint8_t dac_byte = (uint8_t)((limited >> 8) + 128);
 
-        uint32_t head = __atomic_load_n(&s_spk_head, __ATOMIC_RELAXED);
-        uint32_t tail = __atomic_load_n(&s_spk_tail, __ATOMIC_ACQUIRE);
         uint32_t next = (head + 1) & SPK_RING_MASK;
         if (next != tail) {
             s_spk_ring[head] = dac_byte;
-            __atomic_store_n(&s_spk_head, next, __ATOMIC_RELEASE);
+            head = next;
         }
     }
+    __atomic_store_n(&s_spk_head, head, __ATOMIC_RELEASE);
 
-    /* Cap RX backlog to avoid lag */
-    uint32_t max_queued = (s_sample_rate * MAX_AUDIO_LATENCY_MS) / 1000;
-    while (spk_ring_used() > max_queued) {
-        uint32_t t = __atomic_load_n(&s_spk_tail, __ATOMIC_RELAXED);
-        __atomic_store_n(&s_spk_tail, (t + 1) & SPK_RING_MASK, __ATOMIC_RELEASE);
-    }
-
-    /* Pace outgoing TX 1-to-1 with incoming phone SCO clock */
+    /* Pace outgoing TX strictly 1-to-1 with incoming phone SCO clock */
     esp_hf_client_outgoing_data_ready();
 }
 
 static uint32_t bt_hf_outgoing_cb(uint8_t *buf, uint32_t len) {
+    s_sco_tx_pkts++;
+    s_sco_last_tx_len = len;
     uint32_t samples = len / 2;
+
+    uint32_t head = __atomic_load_n(&s_mic_head, __ATOMIC_ACQUIRE);
+    uint32_t tail = __atomic_load_n(&s_mic_tail, __ATOMIC_RELAXED);
+
+    if (s_sco_active) {
+        uint32_t used = (head - tail) & MIC_RING_MASK;
+        uint32_t max_q = (s_sample_rate * MIC_MAX_MS) / 1000;
+        uint32_t target_q = (s_sample_rate * MIC_TARGET_MS) / 1000;
+        if (target_q < samples) {
+            target_q = samples;
+        }
+        if (max_q < samples * 2) {
+            max_q = samples * 2;
+        }
+
+        /* Consumer-only latency trim: drop stale audio cleanly without race */
+        if (used > max_q) {
+            tail = (head - target_q) & MIC_RING_MASK;
+            s_mic_trims++;
+        }
+    }
+
+    int16_t last = s_last_mic_sample;
     for (uint32_t i = 0; i < samples; i++) {
         int16_t s = 0;
         if (s_sco_active) {
-            uint32_t tail = __atomic_load_n(&s_mic_tail, __ATOMIC_RELAXED);
-            uint32_t head = __atomic_load_n(&s_mic_head, __ATOMIC_ACQUIRE);
             if (tail != head) {
                 s = s_mic_ring[tail];
-                __atomic_store_n(&s_mic_tail, (tail + 1) & MIC_RING_MASK, __ATOMIC_RELEASE);
+                tail = (tail + 1) & MIC_RING_MASK;
+                last = s;
+            } else {
+                /* Hold last sample on brief underrun instead of popping to zero */
+                s = last;
+                s_mic_underruns++;
             }
         }
         buf[i * 2] = (uint8_t)(s & 0xFF);
         buf[i * 2 + 1] = (uint8_t)(((uint16_t)s >> 8) & 0xFF);
     }
+    s_last_mic_sample = last;
+    __atomic_store_n(&s_mic_tail, tail, __ATOMIC_RELEASE);
+
     return len;
 }
 
@@ -497,7 +554,6 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
     case ESP_HF_CLIENT_PROF_STATE_EVT:
         if (param->prof_stat.state == ESP_HF_INIT_SUCCESS) {
             ESP_LOGI(TAG, "HFP Client init SUCCESS -> enabling discoverable pairing mode");
-            /* Advertise ONLY after HFP init completes so Android never rejects first connect */
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
         }
         break;
@@ -515,8 +571,6 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
             s_slc_connected = false;
             s_sco_active = false;
             s_ringtone_active = false;
-            spk_ring_reset();
-            mic_ring_reset();
             esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
             ESP_LOGI(TAG, "SLC DISCONNECTED -> discoverable again");
         }
@@ -525,19 +579,32 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
     case ESP_HF_CLIENT_AUDIO_STATE_EVT:
         ESP_LOGI(TAG, "HFP Audio state=%d", param->audio_stat.state);
         if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED) {
+            s_sco_active = false;
             audio_set_sample_rate(8000);
             s_ringtone_active = false;
+            s_sco_rx_pkts = 0;
+            s_sco_tx_pkts = 0;
+            s_mic_trims = 0;
+            s_mic_underruns = 0;
+            s_spk_trims = 0;
+            /* Flush any stale samples before enabling SCO */
+            __atomic_store_n(&s_mic_tail, __atomic_load_n(&s_mic_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             s_sco_active = true;
             ESP_LOGI(TAG, "SCO audio ON: CVSD 8,000 Hz");
         } else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
+            s_sco_active = false;
             audio_set_sample_rate(16000);
             s_ringtone_active = false;
+            s_sco_rx_pkts = 0;
+            s_sco_tx_pkts = 0;
+            s_mic_trims = 0;
+            s_mic_underruns = 0;
+            s_spk_trims = 0;
+            __atomic_store_n(&s_mic_tail, __atomic_load_n(&s_mic_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             s_sco_active = true;
             ESP_LOGI(TAG, "SCO audio ON: mSBC/WBS 16,000 Hz");
         } else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
             s_sco_active = false;
-            spk_ring_reset();
-            mic_ring_reset();
             ESP_LOGI(TAG, "SCO audio OFF");
         }
         break;
@@ -609,8 +676,8 @@ static void bt_hfp_init(void) {
 
 /* ---------------------- Serial Bench & MVP Control Task ----------------- */
 static void run_mic_monitor(void) {
-    ESP_LOGI(TAG, "Mic monitor (5 seconds) on GPIO 34 @ 32 kHz (calibrated mid=%ld)...",
-             (long)s_adc_mid);
+    ESP_LOGI(TAG, "Mic monitor (5 seconds) on GPIO 34 (actual=%lu Hz, mid=%ld)...",
+             (unsigned long)s_adc_measured_hz, (long)s_adc_mid);
     for (int sec = 1; sec <= 5; sec++) {
         s_mon_min = 4095;
         s_mon_max = 0;
@@ -646,7 +713,7 @@ static void handle_cmd(const char *cmd) {
                "  hang           - Reject/hang up call\n"
                "  conn           - Reconnect to phone saved in NVS\n"
                "  unpair         - Clear saved phone & make discoverable\n"
-               "  status         - Show BT/audio/DSP state\n\n");
+               "  status         - Show BT/audio/latency stats\n\n");
     } else if (strcmp(cmd, "mic") == 0) {
         run_mic_monitor();
     } else if (strncmp(cmd, "tone", 4) == 0) {
@@ -730,12 +797,22 @@ static void handle_cmd(const char *cmd) {
         esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE, ESP_BT_GENERAL_DISCOVERABLE);
         ESP_LOGI(TAG, "Cleared saved phone; discoverable as '%s'", BT_DEVICE_NAME);
     } else if (strcmp(cmd, "status") == 0) {
+        uint32_t sr = s_sample_rate ? s_sample_rate : 8000;
+        uint32_t mq = mic_ring_used();
+        uint32_t sq = spk_ring_used();
         ESP_LOGI(TAG,
-                 "SLC=%d SCO=%d rate=%luHz mid=%ld mgain=%ld vol=%ld spk_q=%lu mic_q=%lu saved_peer=%d",
-                 s_slc_connected, s_sco_active, (unsigned long)s_sample_rate,
-                 (long)s_adc_mid, (long)s_mic_gain, (long)s_spk_vol,
-                 (unsigned long)spk_ring_used(), (unsigned long)mic_ring_used(),
-                 s_has_peer_bda);
+                 "SLC=%d SCO=%d rate=%luHz adc_actual=%luHz mid=%ld mgain=%ld vol=%ld",
+                 s_slc_connected, s_sco_active, (unsigned long)sr,
+                 (unsigned long)s_adc_measured_hz, (long)s_adc_mid,
+                 (long)s_mic_gain, (long)s_spk_vol);
+        ESP_LOGI(TAG,
+                 "mic_q=%lu (%lums) spk_q=%lu (%lums) rx=%lu tx=%lu tx_len=%luB trims=%lu/%lu underrun=%lu",
+                 (unsigned long)mq, (unsigned long)((mq * 1000) / sr),
+                 (unsigned long)sq, (unsigned long)((sq * 1000) / sr),
+                 (unsigned long)s_sco_rx_pkts, (unsigned long)s_sco_tx_pkts,
+                 (unsigned long)s_sco_last_tx_len,
+                 (unsigned long)s_mic_trims, (unsigned long)s_spk_trims,
+                 (unsigned long)s_mic_underruns);
     } else if (cmd[0] != '\0') {
         ESP_LOGW(TAG, "Unknown cmd '%s' (type 'help')", cmd);
     }
@@ -746,7 +823,7 @@ static void console_task(void *arg) {
     char line[96];
     size_t pos = 0;
 
-    printf("\nRetroBrick HFP ready. Type 'help' for bench & call commands.\n");
+    printf("\nRetroBrick HFP v2 (low-latency) ready. Type 'help' for commands.\n");
     while (1) {
         int ch = fgetc(stdin);
         if (ch == EOF) {
