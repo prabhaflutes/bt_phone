@@ -568,7 +568,7 @@ static void bt_hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_par
                 s_ring_cadence_tick = 0;
                 s_ringtone_active = true;
             }
-        } else if (param->call_setup.status == ESP_HF_CALL_SETUP_STATUS_NONE) {
+        } else if (param->call_setup.status == ESP_HF_CALL_SETUP_STATUS_IDLE) {
             s_ringtone_active = false;
         }
         break;
