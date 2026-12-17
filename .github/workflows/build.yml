@@ -15,20 +15,17 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set target and build firmware
+        shell: bash
         run: |
-          source /opt/esp/idf/export.sh
+          . /opt/esp/idf/export.sh
           idf.py set-target esp32
           idf.py build
+          idf.py merge-bin -o bt_phone_merged.bin -f raw
           mkdir -p out
           cp build/bootloader/bootloader.bin out/
           cp build/partition_table/partition-table.bin out/
           cp build/bt_phone.bin out/
-          esptool.py --chip esp32 merge_bin \
-            -o out/bt_phone_merged.bin \
-            --flash_mode dio --flash_size 4MB \
-            0x1000 build/bootloader/bootloader.bin \
-            0x8000 build/partition_table/partition-table.bin \
-            0x10000 build/bt_phone.bin
+          cp build/bt_phone_merged.bin out/
 
       - name: Upload flashable binaries
         uses: actions/upload-artifact@v4
