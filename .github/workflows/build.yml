@@ -1,0 +1,22 @@
+name: Build ESP32 firmware
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and merge
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py set-target esp32
+          idf.py build
+          cd build
+          esptool.py --chip esp32 merge_bin -o merged-firmware.bin @flash_args
+      - uses: actions/upload-artifact@v4
+        with:
+          name: merged-firmware
+          path: build/merged-firmware.bin
