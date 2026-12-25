@@ -1,0 +1,39 @@
+{
+  "apps": [
+    {
+      "name": "Weather",
+      "file": "weather.bapp",
+      "version": "1.1.0",
+      "size": 2138,
+      "crc32": "311F0499"
+    },
+    {
+      "name": "Calculator",
+      "file": "calc.bapp",
+      "version": "1.0.0",
+      "size": 1852,
+      "crc32": "2AF05178"
+    },
+    {
+      "name": "Stopwatch",
+      "file": "stopwatch.bapp",
+      "version": "1.0.0",
+      "size": 1593,
+      "crc32": "8AD9DB9B"
+    },
+    {
+      "name": "Snake",
+      "file": "snake.bapp",
+      "version": "1.0.0",
+      "size": 2113,
+      "crc32": "2348CE84"
+    },
+    {
+      "name": "Speedometer",
+      "file": "speedo.bapp",
+      "version": "1.0.0",
+      "size": 1137,
+      "crc32": "DCF8A03D"
+    }
+  ]
+}

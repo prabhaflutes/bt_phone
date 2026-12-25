@@ -1,0 +1,74 @@
+name: Build BaseOS v4.0 (Integrated Phone HFP)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch Adafruit display components
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          mkdir -p components
+          git clone --depth 1 https://github.com/adafruit/Adafruit_BusIO.git components/Adafruit_BusIO
+          git clone --depth 1 https://github.com/adafruit/Adafruit-GFX-Library.git components/Adafruit_GFX
+          git clone --depth 1 https://github.com/adafruit/Adafruit-ST7735-Library.git components/Adafruit_ST7789
+
+          cat > components/Adafruit_BusIO/CMakeLists.txt << 'EOF'
+          file(GLOB SRCS "*.cpp" "*.c" "src/*.cpp" "src/*.c")
+          set(INC_DIRS ".")
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src")
+            list(APPEND INC_DIRS "src")
+          endif()
+          idf_component_register(SRCS ${SRCS} INCLUDE_DIRS ${INC_DIRS} REQUIRES arduino-esp32)
+          EOF
+
+          cat > components/Adafruit_GFX/CMakeLists.txt << 'EOF'
+          file(GLOB SRCS "*.cpp" "*.c" "src/*.cpp" "src/*.c")
+          set(INC_DIRS ".")
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src")
+            list(APPEND INC_DIRS "src")
+          endif()
+          idf_component_register(SRCS ${SRCS} INCLUDE_DIRS ${INC_DIRS} REQUIRES arduino-esp32 Adafruit_BusIO)
+          EOF
+
+          cat > components/Adafruit_ST7789/CMakeLists.txt << 'EOF'
+          file(GLOB SRCS "*.cpp" "*.c" "src/*.cpp" "src/*.c")
+          set(INC_DIRS ".")
+          if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src")
+            list(APPEND INC_DIRS "src")
+          endif()
+          idf_component_register(SRCS ${SRCS} INCLUDE_DIRS ${INC_DIRS} REQUIRES arduino-esp32 Adafruit_BusIO Adafruit_GFX)
+          EOF
+
+      - name: Build BaseOS v4.0 with ESP-IDF v5.5
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py set-target esp32
+          idf.py build
+          esptool.py --chip esp32 merge_bin -o BaseOS_v4.0_merged.bin \
+            --flash_mode dio --flash_freq 40m --flash_size 4MB \
+            0x1000 build/bootloader/bootloader.bin \
+            0x8000 build/partition_table/partition-table.bin \
+            0xe000 build/ota_data_initial.bin \
+            0x10000 build/baseos.bin
+          cp build/baseos.bin BaseOS_v4.0.bin
+          ls -lh BaseOS_v4.0_merged.bin BaseOS_v4.0.bin
+
+      - name: Upload BaseOS v4.0 Firmware Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BaseOS-v4.0-Integrated-Phone
+          path: |
+            BaseOS_v4.0_merged.bin
+            BaseOS_v4.0.bin

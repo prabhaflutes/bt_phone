@@ -1,0 +1,114 @@
+# BaseOS Instant App: Keypad Calculator
+# 0-9 type digits | UP:+ DOWN:- LEFT:* RIGHT:/ | OK:= | * Clear | # Backspace
+
+func init
+  cur = "0"
+  acc = 0
+  op = 0
+  fresh = 1
+  expr = ""
+end
+
+func apply_op
+  v = num(cur)
+  if op == 1
+    acc = acc + v
+  elif op == 2
+    acc = acc - v
+  elif op == 3
+    acc = acc * v
+  elif op == 4
+    if v != 0
+      acc = acc / v
+    else
+      toast "Divide by 0", C_ERR
+      acc = 0
+    end
+  else
+    acc = v
+  end
+  cur = str(acc)
+  op = 0
+  fresh = 1
+end
+
+func set_op
+  if op != 0 && fresh == 0
+    call apply_op
+  else
+    acc = num(cur)
+  end
+  op = next_op
+  fresh = 1
+end
+
+func key
+  if k_back
+    exit
+  end
+  d = k_digit
+  if d >= 0
+    if fresh == 1 || cur == "0"
+      cur = str(d)
+      fresh = 0
+    elif len(cur) < 12
+      cur = cur + str(d)
+    end
+  elif k_up
+    next_op = 1
+    call set_op
+  elif k_down
+    next_op = 2
+    call set_op
+  elif k_left
+    next_op = 3
+    call set_op
+  elif k_right
+    next_op = 4
+    call set_op
+  elif k_ok
+    call apply_op
+  elif k_star
+    cur = "0"
+    acc = 0
+    op = 0
+    fresh = 1
+  elif k_hash
+    if len(cur) > 1
+      cur = sub(cur, 0, len(cur) - 1)
+    else
+      cur = "0"
+    end
+  end
+end
+
+func draw
+  bg C_BG
+  bar "Calculator"
+
+  card 8, 28, 224, 62, 1
+  osym = ""
+  if op == 1
+    osym = "+"
+  elif op == 2
+    osym = "-"
+  elif op == 3
+    osym = "x"
+  elif op == 4
+    osym = "/"
+  end
+  if op != 0
+    text 16, 36, 1, C_DIM, str(acc) + " " + osym
+  end
+  ctext 120, 54, 2, C_WHITE, cur
+
+  card 8, 98, 224, 110, 0
+  ctext 120, 108, 1, C_ACCENT, "KEYPAD CONTROLS"
+  text 18, 126, 1, C_TEXT, "0-9   Type number"
+  text 18, 140, 1, C_OK,   "UP +   DOWN -   LEFT x   RIGHT /"
+  text 18, 154, 1, C_WARN, "OK    Equals (=)"
+  text 18, 168, 1, C_DIM,  "*     Clear all"
+  text 18, 182, 1, C_DIM,  "#     Backspace"
+
+  soft "* CLR", "=", "BACK"
+end

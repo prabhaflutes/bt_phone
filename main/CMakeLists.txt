@@ -1,0 +1,44 @@
+idf_component_register(
+    SRCS
+        "app_files.cpp"
+        "app_gps.cpp"
+        "app_launcher.cpp"
+        "app_loader.cpp"
+        "app_map.cpp"
+        "app_phone.cpp"
+        "app_quick.cpp"
+        "app_registry.cpp"
+        "app_runtime.cpp"
+        "app_settings.cpp"
+        "app_store.cpp"
+        "app_wifi.cpp"
+        "display_strip.cpp"
+        "gps_logger.cpp"
+        "gps_nmea.cpp"
+        "hfp_audio.cpp"
+        "keypad_165.cpp"
+        "main.cpp"
+        "notify.cpp"
+        "scratch.cpp"
+        "sd_storage.cpp"
+        "settings_store.cpp"
+        "sys_ctrl.cpp"
+        "time_sync.cpp"
+        "ui_common.cpp"
+        "web_mirror.cpp"
+        "wifi_manager.cpp"
+    INCLUDE_DIRS "."
+    REQUIRES
+        arduino-esp32
+        Adafruit_BusIO
+        Adafruit_GFX
+        Adafruit_ST7789
+        bt
+        nvs_flash
+        app_update
+        esp_driver_i2s
+        esp_driver_gpio
+        esp_timer
+)
+
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=misleading-indentation -Wno-error=format-truncation)

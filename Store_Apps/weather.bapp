@@ -1,0 +1,96 @@
+# BaseOS Instant App: Live Online Weather (Open-Meteo, zero API key!)
+# Uses live GPS coordinates when available, otherwise Patna, Bihar.
+
+func init
+  set_tick 1000
+  status = "Press OK to fetch"
+  temp = "--"
+  hum = "--"
+  wind = "--"
+  cond = "Tap SELECT"
+  city = "Patna"
+  lat = 25.59
+  lon = 85.14
+  auto = 1
+end
+
+func fetch
+  if !wifi()
+    status = "Connect Wi-Fi first"
+    cond = "Offline"
+    return
+  end
+  if gps_fix()
+    lat = round(gps_lat() * 100) / 100
+    lon = round(gps_lon() * 100) / 100
+    city = "GPS " + fmt(lat, 2) + "," + fmt(lon, 2)
+  else
+    lat = 25.59
+    lon = 85.14
+    city = "Patna, IN"
+  end
+  url = "https://api.open-meteo.com/v1/forecast?latitude=" + fmt(lat, 2) + "&longitude=" + fmt(lon, 2) + "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code"
+  code = http_get(url)
+  if code == 200
+    temp = fmt(hget2("current", "temperature_2m"), 1)
+    hum = str(round(hget2("current", "relative_humidity_2m")))
+    wind = fmt(hget2("current", "wind_speed_10m"), 1)
+    wc = hget2("current", "weather_code")
+    if wc == 0
+      cond = "Clear sky"
+    elif wc <= 3
+      cond = "Partly cloudy"
+    elif wc <= 48
+      cond = "Foggy"
+    elif wc <= 67
+      cond = "Rain"
+    elif wc <= 77
+      cond = "Snow"
+    elif wc <= 82
+      cond = "Rain showers"
+    else
+      cond = "Thunderstorm"
+    end
+    status = "Updated " + sub(time_str(), 0, 5)
+    sd_write "weather_cache.txt", temp + " C|" + cond + "|" + status
+  else
+    status = "HTTP error " + str(code)
+  end
+end
+
+func tick
+  if auto == 1 && wifi()
+    auto = 0
+    call fetch
+    redraw
+  end
+end
+
+func key
+  if k_back
+    exit
+  end
+  if k_ok || k_menu
+    call fetch
+  end
+end
+
+func draw
+  bg C_BG
+  bar "Weather"
+  card 8, 28, 224, 92, 0
+  clabel 120, 36, C_DIM, city
+  ctext 120, 58, 3, C_ACCENT, temp + " C"
+  clabel 120, 92, C_TEXT, cond
+
+  card 8, 128, 108, 52, 0
+  ctext 62, 136, 1, C_DIM, "HUMIDITY"
+  clabel 62, 152, C_TEAL, hum + "%"
+
+  card 124, 128, 108, 52, 0
+  ctext 178, 136, 1, C_DIM, "WIND"
+  clabel 178, 152, C_OK, wind + " km/h"
+
+  ctext 120, 192, 1, C_DIM, status
+  soft "SYNC", "REFRESH", "BACK"
+end

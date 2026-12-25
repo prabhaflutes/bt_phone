@@ -1,0 +1,40 @@
+# BaseOS Unified v4.0 — Always-On Integrated Bluetooth Classic HFP + Arduino Component
+CONFIG_IDF_TARGET="esp32"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Arduino-ESP32 autostart (runs setup() and loop() on Core 1 with 16 KB stack)
+CONFIG_AUTOSTART_ARDUINO=y
+CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# Always-On Bluetooth Classic HFP Client (HCI audio path for <50 ms SCO)
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CLASSIC_ENABLED=y
+CONFIG_BT_BLE_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BTDM=y
+CONFIG_BT_HFP_ENABLE=y
+CONFIG_BT_HFP_CLIENT_ENABLE=y
+CONFIG_BT_HFP_AUDIO_DATA_PATH_HCI=y
+CONFIG_BT_HFP_WBS_ENABLE=y
+CONFIG_BTDM_CTRL_PINNED_TO_CORE_0=y
+CONFIG_BT_BLUEDROID_PINNED_TO_CORE_0=y
+
+# Build fix 1: stop esp_diagnostics wrapping the log functions (undefined __wrap_esp_log_write)
+CONFIG_DIAG_USE_EXTERNAL_LOG_WRAP=y
+
+# Build fix 2: Arduino's ssl_client.cpp is skipped unless PSK is enabled (undefined ssl_* functions)
+CONFIG_MBEDTLS_PSK_MODES=y
+CONFIG_MBEDTLS_KEY_EXCHANGE_PSK=y
+
+# Build fix 3: IRAM overflow. Keep Wi-Fi speed code in flash (slightly lower Wi-Fi throughput)
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+
+# Build fix 4: static DRAM overflow
+CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY=y
+CONFIG_BT_STACK_NO_LOG=y

@@ -1,0 +1,55 @@
+# BaseOS Instant App: Live GPS Speedometer & Altitude
+# Works completely offline with live GPS + peak speed reset via OK.
+
+func init
+  set_tick 500
+  maxspd = 0
+end
+
+func tick
+  if gps_fix()
+    s = gps_spd()
+    if s > maxspd
+      maxspd = s
+    end
+  end
+  redraw
+end
+
+func key
+  if k_back
+    exit
+  end
+  if k_ok
+    maxspd = 0
+    toast "Peak speed reset", C_OK
+  end
+end
+
+func draw
+  bg C_BG
+  bar "Speedometer"
+
+  card 8, 28, 224, 86, 0
+  if gps_fix()
+    ctext 120, 42, 4, C_OK, fmt(gps_spd(), 1)
+    ctext 120, 82, 1, C_DIM, "km/h   (LIVE GPS FIX)"
+  else
+    ctext 120, 42, 4, C_DIM, "--.-"
+    ctext 120, 82, 1, C_WARN, "Waiting for GPS satellites..."
+  end
+
+  card 8, 122, 108, 44, 0
+  ctext 62, 128, 1, C_DIM, "PEAK"
+  clabel 62, 142, C_ACCENT, fmt(maxspd, 1) + " km/h"
+
+  card 124, 122, 108, 44, 0
+  ctext 178, 128, 1, C_DIM, "ALTITUDE"
+  clabel 178, 142, C_TEAL, str(round(gps_alt())) + " m"
+
+  card 8, 172, 224, 36, 0
+  ctext 120, 180, 1, C_TEXT, "Sats: " + str(gps_sats()) + "   " + fmt(gps_lat(), 4) + ", " + fmt(gps_lon(), 4)
+  ctext 120, 194, 1, C_DIM, date_str() + "  " + time_str()
+
+  soft "", "RESET", "BACK"
+end
