@@ -1,0 +1,98 @@
+# BaseOS Instant App: Stopwatch + Lap Timer
+# OK: Start/Pause | MENU / #: Lap | *: Reset | BACK: Exit
+
+func init
+  set_tick 80
+  running = 0
+  elapsed = 0
+  t0 = 0
+  laps = 0
+  l1 = ""
+  l2 = ""
+  l3 = ""
+end
+
+func total_ms
+  if running == 1
+    tot = elapsed + (millis() - t0)
+  else
+    tot = elapsed
+  end
+end
+
+func fmt_time
+  cs = floor((tot % 1000) / 10)
+  sec = floor(tot / 1000) % 60
+  mn = floor(tot / 60000)
+  tstr = pad2(mn) + ":" + pad2(sec) + "." + pad2(cs)
+end
+
+func tick
+  if running == 1
+    redraw
+  end
+end
+
+func key
+  if k_back
+    exit
+  end
+  if k_ok
+    if running == 0
+      t0 = millis()
+      running = 1
+    else
+      elapsed = elapsed + (millis() - t0)
+      running = 0
+    end
+  elif k_menu || k_hash
+    call total_ms
+    call fmt_time
+    laps = laps + 1
+    l3 = l2
+    l2 = l1
+    l1 = "Lap " + str(laps) + "   " + tstr
+  elif k_star
+    running = 0
+    elapsed = 0
+    laps = 0
+    l1 = ""
+    l2 = ""
+    l3 = ""
+  end
+end
+
+func draw
+  bg C_BG
+  bar "Stopwatch"
+  call total_ms
+  call fmt_time
+
+  card 8, 30, 224, 68, running
+  ctext 120, 48, 3, C_WHITE, tstr
+  if running == 1
+    ctext 120, 82, 1, C_OK, "RUNNING"
+  else
+    ctext 120, 82, 1, C_DIM, "PAUSED"
+  end
+
+  card 8, 106, 224, 100, 0
+  text 18, 114, 1, C_ACCENT, "LAPS  (MENU=Lap, *=Reset)"
+  if l1 != ""
+    label 18, 132, C_TEXT, l1
+  else
+    text 18, 148, 1, C_DIM, "No laps recorded yet"
+  end
+  if l2 != ""
+    label 18, 156, C_DIM, l2
+  end
+  if l3 != ""
+    label 18, 180, C_DIM, l3
+  end
+
+  if running == 1
+    soft "LAP", "PAUSE", "BACK"
+  else
+    soft "LAP", "START", "BACK"
+  end
+end

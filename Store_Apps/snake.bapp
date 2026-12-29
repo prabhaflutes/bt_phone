@@ -1,0 +1,126 @@
+# BaseOS Instant App: Smooth Snake Game (with SD High Score!)
+# Grid: 22x16 cells (10x10 px each) -> x: 10..230, y: 40..200
+
+func init
+  set_tick 150
+  best = num(sd_read("snake_hi.txt"))
+  call reset
+end
+
+func reset
+  slen = 4
+  dx = 1
+  dy = 0
+  score = 0
+  dead = 0
+  // Store snake X in a[0..79], Y in a[80..159]
+  for i = 0 to 3
+    a[i] = 10 - i
+    a[80 + i] = 8
+  end
+  call spawn_food
+end
+
+func spawn_food
+  fx = rand(22)
+  fy = rand(16)
+end
+
+func key
+  if k_back
+    exit
+  end
+  if dead == 1
+    if k_ok
+      call reset
+    end
+    return
+  end
+  if k_up && dy != 1
+    dx = 0
+    dy = -1
+  elif k_down && dy != -1
+    dx = 0
+    dy = 1
+  elif k_left && dx != 1
+    dx = -1
+    dy = 0
+  elif k_right && dx != -1
+    dx = 1
+    dy = 0
+  end
+end
+
+func tick
+  if dead == 1
+    return
+  end
+  nx = a[0] + dx
+  ny = a[80] + dy
+  if nx < 0 || nx >= 22 || ny < 0 || ny >= 16
+    dead = 1
+    if score > best
+      best = score
+      sd_write "snake_hi.txt", str(best)
+    end
+    redraw
+    return
+  end
+  // Check self-hit
+  for i = 1 to slen - 1
+    if a[i] == nx && a[80 + i] == ny
+      dead = 1
+      if score > best
+        best = score
+        sd_write "snake_hi.txt", str(best)
+      end
+      redraw
+      return
+    end
+  end
+  ate = 0
+  if nx == fx && ny == fy
+    ate = 1
+    score = score + 1
+    if slen < 78
+      slen = slen + 1
+    end
+    call spawn_food
+  end
+  // Shift body
+  for i = slen - 1 to 1 step -1
+    a[i] = a[i - 1]
+    a[80 + i] = a[80 + i - 1]
+  end
+  a[0] = nx
+  a[80] = ny
+  redraw
+end
+
+func draw
+  bg C_BG
+  bar "Snake"
+  text 10, 26, 1, C_TEXT, "Score " + str(score)
+  text 145, 26, 1, C_WARN, "Best " + str(best)
+  box 9, 39, 222, 162, C_BORDER
+
+  // Food
+  rrect 10 + fx * 10 + 1, 40 + fy * 10 + 1, 8, 8, 3, C_ERR
+
+  // Snake body
+  for i = slen - 1 to 0 step -1
+    col = C_OK
+    if i == 0
+      col = C_ACCENT
+    end
+    rrect 10 + a[i] * 10 + 1, 40 + a[80 + i] * 10 + 1, 8, 8, 2, col
+  end
+
+  if dead == 1
+    card 40, 86, 160, 68, 1
+    clabel 120, 96, C_ERR, "GAME OVER"
+    ctext 120, 122, 1, C_TEXT, "Press OK to play again"
+  end
+
+  soft "", "OK", "BACK"
+end
