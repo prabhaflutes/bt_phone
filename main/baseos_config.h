@@ -1,6 +1,6 @@
 #pragma once
 // =====================================================================
-//  BaseOS Unified - baseos_config.h  (v3.1.0)
+//  BaseOS Unified - baseos_config.h  (v4.2.0)
 //  Locked pinout, UI palette, key masks, timing constants.
 //  (Named baseos_config.h on purpose: a plain "config.h" collides with library headers in ArduinoDroid.)
 // =====================================================================
@@ -267,7 +267,7 @@ constexpr uint32_t STATS_PERIOD_MS = 1000;
 constexpr int8_t   PIN_TFT_BLK           = -1;
 constexpr uint32_t LOCK_CHORD_WINDOW_MS  = 1000;  // MENU, then * within this time
 constexpr uint32_t LOCK_SLEEP_MS         = 10000; // locked screen blanks after this
-constexpr uint32_t APP_MAX_BYTES         = 1966080UL;   // ota partition size
+constexpr uint32_t APP_MAX_BYTES         = 1441792UL;   // app1 (ota_1) partition size: 0x160000 (1.375 MB)
 constexpr uint8_t  NOTIF_MAX             = 20;     // RAM inbox
 constexpr uint32_t NOTIF_TOAST_MS        = 3000;
 constexpr uint8_t  BAT_LOW_PCT           = 15;

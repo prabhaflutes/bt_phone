@@ -215,7 +215,7 @@ bool settings_update(uint32_t jp, uint32_t jpr, uint32_t lp, bool physOkHeld, bo
       else if (s_confTag == 3) { if (sd_ready()) SD.remove(APPS_DIR "/_store.json"); ui_toast("Store cache cleared", Theme::OK, 1800); }
       else if (s_confTag == 4 && s_sel < s_trackN) {
         char p[48]; snprintf(p, sizeof(p), TRACK_DIR "/%s", s_tracks[s_sel]);
-        if (SD.remove(p)) { loadTracks(); fixScroll(s_trackN); ui_toast("Track deleted", Theme::OK, 1500); }
+        if (sd_ready() && SD.remove(p)) { loadTracks(); fixScroll(s_trackN); ui_toast("Track deleted", Theme::OK, 1500); }
       }
     }
     return jp != 0;

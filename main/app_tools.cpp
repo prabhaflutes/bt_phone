@@ -44,6 +44,7 @@ static void scanMemos() {
 }
 
 static void nextMemoPath(char* out, size_t cap) {
+  if (!sd_ready()) { out[0] = '\0'; return; }
   for (uint16_t i = 1; i <= 999; i++) {
     snprintf(out, cap, "/memos/MEMO_%03u.wav", (unsigned)i);
     if (!SD.exists(out)) return;
@@ -74,7 +75,8 @@ bool memos_update(uint32_t jp, uint32_t jpr, uint32_t lp, uint32_t now, NavReque
   if (hfp_memo_is_rec()) {
     if (jp & (KEY_SELECT | KEY_ACTION | KEY_BACK)) {
       hfp_memo_stop_rec();
-      delay(60);
+      const uint32_t t0 = millis();
+      while (hfp_memo_is_rec() && (uint32_t)(millis() - t0) < 300UL) delay(5);
       scanMemos();
       ui_toast("Memo saved", Theme::OK, 1400);
       return true;
@@ -118,6 +120,7 @@ bool memos_update(uint32_t jp, uint32_t jpr, uint32_t lp, uint32_t now, NavReque
     return true;
   }
   if ((jp & KEY_MENU) && s_memoN > 0) {
+    if (!sd_ready()) { ui_toast("Insert SD card", Theme::ERR, 1600); return true; }
     char path[48];
     snprintf(path, sizeof(path), "/memos/%s", s_memos[s_memoSel]);
     SD.remove(path);

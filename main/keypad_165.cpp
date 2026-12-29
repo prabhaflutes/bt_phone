@@ -252,7 +252,10 @@ void Keypad165::begin(bool hardware) {
   _stable = 0;
   _evPress = _evRelease = _evLong = _evRepeat = 0;
   _lastMirror = _pMirror;
-  _pPress = _pRelease = _pLong = _pRepeat = 0;
+  _pPress = 0;
+  _pRelease = 0;
+  _pLong = 0;
+  _pRepeat = 0;
   _pMirror = false;
   _longDone = _chgMask = 0;
   memset(_chgAt, 0, sizeof(_chgAt));
@@ -260,7 +263,8 @@ void Keypad165::begin(bool hardware) {
   memset(_nextRep, 0, sizeof(_nextRep));
   _lastScan = 0;
   _sqHead = _sqTail = 0;
-  _vqHead = _vqTail = 0;
+  _vqHead = 0;
+  _vqTail = 0;
   _injMask = 0;
   _injUntil = _injGapUntil = 0;
 
@@ -421,7 +425,10 @@ void Keypad165::update() {
   _evRelease = _pRelease;
   _evLong = _pLong;
   _evRepeat = _pRepeat;
-  _pPress = _pRelease = _pLong = _pRepeat = 0;
+  _pPress = 0;
+  _pRelease = 0;
+  _pLong = 0;
+  _pRepeat = 0;
   portEXIT_CRITICAL(&_mux);
 }
 

@@ -48,7 +48,7 @@ button.on small{color:#dcebff}
 #ub{width:100%;height:38px;font-size:13px;background:linear-gradient(180deg,#1a2944 0%,#131e33 100%);border-color:#324a75}
 #us{font-size:11px;color:#8aa0c4;margin-top:5px;min-height:14px}
 </style></head><body><div id="w"><div class="shell">
-<div class="top"><span class="brand">BaseOS v3.1</span><span class="st"><i id="d" class="dot"></i><span id="s">connecting...</span></span></div>
+<div class="top"><span class="brand">BaseOS v4.2</span><span class="st"><i id="d" class="dot"></i><span id="s">connecting...</span></span></div>
 <div class="bezel"><canvas id="c" width="240" height="240"></canvas></div>
 <div id="p" class="pad"></div>
 <div class="up"><input type="file" id="f" accept=".bapp,.bin" style="display:none">
@@ -324,7 +324,6 @@ static void handleFb() {
   }
   s_streaming = false;
   flushRle(cl, fill);
-  cl.flush();
   cl.stop();
 }
 
@@ -409,6 +408,7 @@ static void handleUploadData() {
         if (s_upBytes < 4096)                                  { upFail("File too small"); break; }
         if (!app_image_header_ok(s_upHdr, s_upHdrN, &why))     { upFail(why ? why : "Not an ESP32 app image"); break; }
       }
+      if (!sd_ready())                                          { upFail("SD card removed"); break; }
       char dst[64];
       snprintf(dst, sizeof(dst), "%s/%s", APPS_DIR, s_upName);
       SD.remove(dst);

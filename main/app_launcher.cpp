@@ -312,7 +312,7 @@ bool drawer_update(uint32_t jp, uint32_t jpr, uint32_t lp, NavRequest& nav) {
       const AppItem a = reg_item(s_drwSel);
       if (a.kind != AK_BUILTIN) {
         char p[64]; snprintf(p, sizeof(p), "%s/%s", APPS_DIR, a.file);
-        if (SD.remove(p)) { loader_forgetCache(p); dock_removeId(a.id); reg_markStale(); ui_toast("Uninstalled", Theme::OK, 1800); }
+        if (sd_ready() && SD.remove(p)) { loader_forgetCache(p); dock_removeId(a.id); reg_markStale(); ui_toast("Uninstalled", Theme::OK, 1800); }
         else ui_toast("Delete failed", Theme::ERR, 2000);
       }
     }

@@ -1,4 +1,4 @@
-# BaseOS Unified v4.0.0 Partition Table (4 MB ESP32 DevKit V1)
+# BaseOS Unified v4.2.0 Partition Table (4 MB ESP32 DevKit V1)
 # app0 (ota_0): 2.5 MB  - BaseOS Unified + Integrated Always-On Bluetooth HFP Phone
 # app1 (ota_1): 1.375 MB - Optional OTA / secondary app slot
 # Name,   Type, SubType, Offset,   Size,     Flags

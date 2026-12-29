@@ -35,12 +35,11 @@ void settings_setGpsLog(bool on) { s_d.gpsLog = on;  putBool("gps_log", on); }
 
 void settings_releaseBluetoothRam() {
 #if defined(CONFIG_BT_ENABLED)
-  esp_bt_controller_mem_release(ESP_BT_MODE_BLE);      // keep BT Classic HFP active; release BLE RAM only
+  esp_bt_controller_mem_release(ESP_BT_MODE_BLE);      // keep BT Classic HFP active; release BLE RAM once before init
 #endif
 }
 
 void settings_releaseBluetooth() {
-  settings_releaseBluetoothRam();
   gShared.btEnabled = 1;
   shared_seal();
 }

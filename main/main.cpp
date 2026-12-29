@@ -1,6 +1,6 @@
 // =====================================================================
-//  BaseOS Unified v3.1.0  (Blueprint UI + Fast Async Map + About Phone Fix)
-//  ArduinoDroid: Board "ESP32 Dev Module" -> Partition "Minimal SPIFFS (1.9MB APP with OTA)"
+//  BaseOS Unified v4.2.0  (Always-On Integrated HFP Phone + StripCanvas UI)
+//  ESP-IDF v5.5 + arduino-esp32 3.3.0 (app0 = 2.5 MB, app1 = 1.375 MB)
 // =====================================================================
 #include <FS.h>
 #include <SPI.h>
@@ -101,7 +101,7 @@ void app_drawFrame(StripCanvas& c, void* user) {
   (void)user;
   if (loader_busy())      { loader_draw(c); return; }
   if (sys_flashlightOn()) { sys_flashDraw(c); return; }
-  if (sys_locked() && !phone_isIncomingRinging()) { sys_lockDraw(c); ui_toastDraw(c); return; }
+  if (sys_locked() && !phone_isIncomingRinging() && !tools_alertActive()) { sys_lockDraw(c); ui_toastDraw(c); return; }
 
   const bool blankPw = web_isStreamingMirror();
   switch (g_cur) {
@@ -288,6 +288,7 @@ void loop() {
   }
   if (sys_locked()) {
     if (phone_isIncomingRinging()) { if (phone_handleLockedKeys(jp)) g_dirty = true; jp = jpr = lp = 0; }
+    else if (tools_alertActive() && jp) { NavRequest tn = {}; if (tools_update(jp, jpr, lp, now, tn)) g_dirty = true; jp = jpr = lp = 0; }
     else if (sys_lockUpdate(jp, now)) g_dirty = true;
     if (!sys_locked()) g_ignore |= keypad.held();
     jp = jpr = lp = 0;

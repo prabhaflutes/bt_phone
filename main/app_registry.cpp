@@ -48,10 +48,16 @@ static void sortApps() {
 }
 
 static void seedBuiltins() {
-  struct OldUse { char id[36]; uint32_t u; };
-  static OldUse old[REG_MAX_APPS];
-  const uint8_t oldN = s_count;
-  for (uint8_t i = 0; i < oldN; i++) { ui_copy(old[i].id, sizeof(old[i].id), s_apps[i].id); old[i].u = s_apps[i].lastUsed; }
+  struct OldUse { char id[20]; uint32_t u; };
+  OldUse old[10];
+  uint8_t oldN = 0;
+  for (uint8_t i = 0; i < s_count && oldN < 10; i++) {
+    if (s_apps[i].kind == AK_BUILTIN) {
+      ui_copy(old[oldN].id, sizeof(old[oldN].id), s_apps[i].id);
+      old[oldN].u = s_apps[i].lastUsed;
+      oldN++;
+    }
+  }
   s_count = 0;
   addBuiltin("builtin:phone",    "Phone",    UI_ICON_PHONE);
   addBuiltin("builtin:memos",    "Memos",    UI_ICON_TRACK);

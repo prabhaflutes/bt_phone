@@ -1,6 +1,6 @@
 #pragma once
 // =====================================================================
-//  BaseOS Unified v4.0 - app_phone.h
+//  BaseOS Unified v4.2 - app_phone.h
 //  Integrated Feature-Phone UI (Instant Dial, Active Call, Incoming Override,
 //  In-Call DTMF, Recents Hub, BT Pairing & Audio Tests)
 // =====================================================================

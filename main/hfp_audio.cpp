@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <Preferences.h>
 #include <SD.h>
@@ -35,6 +36,9 @@ static volatile bool     s_memo_play = false;
 static volatile uint32_t s_memo_start_ms = 0;
 
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
+static portMUX_TYPE s_ring_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_memo_mux = portMUX_INITIALIZER_UNLOCKED;
+
 #define RING_CAP 768
 struct TinyRing {
   uint8_t  buf[RING_CAP];
@@ -59,9 +63,10 @@ static uint32_t s_far_end_hold_ms = 0;
 static volatile bool s_cind_call = false;
 static volatile int  s_cind_setup = 0; // 0=idle, 1=incoming, 2=outgoing
 
+static constexpr uint16_t MEMO_CHUNK_SAMPLES = 512;
 static File     s_memo_file;
 static uint32_t s_memo_data_bytes = 0;
-static int16_t  s_memo_chunk[512]; // 1 KB chunk buffer for smooth SD writes
+static int16_t* s_memo_chunk = nullptr; // allocated only while recording (1 KB)
 static uint16_t s_memo_chunk_pos = 0;
 
 static uint32_t hfp_now_ms() { return (uint32_t)(esp_timer_get_time() / 1000ULL); }
@@ -101,15 +106,20 @@ static void writeWavHeader(File& f, uint32_t sampleRate, uint32_t dataBytes) {
 
 static void memo_close_internal() {
   if (s_memo_rec && s_memo_file) {
-    if (s_memo_chunk_pos > 0) {
-      s_memo_file.write(reinterpret_cast<const uint8_t*>(s_memo_chunk), s_memo_chunk_pos * 2);
-      s_memo_data_bytes += (uint32_t)(s_memo_chunk_pos * 2);
-      s_memo_chunk_pos = 0;
+    if (sd_ready()) {
+      if (s_memo_chunk && s_memo_chunk_pos > 0) {
+        s_memo_file.write(reinterpret_cast<const uint8_t*>(s_memo_chunk), s_memo_chunk_pos * 2);
+        s_memo_data_bytes += (uint32_t)(s_memo_chunk_pos * 2);
+      }
+      writeWavHeader(s_memo_file, 8000, s_memo_data_bytes);
     }
-    writeWavHeader(s_memo_file, 8000, s_memo_data_bytes);
     s_memo_file.close();
   } else if (s_memo_file) {
     s_memo_file.close();
+  }
+  if (s_memo_chunk) {
+    free(s_memo_chunk);
+    s_memo_chunk = nullptr;
   }
   s_memo_rec  = false;
   s_memo_play = false;
@@ -130,36 +140,43 @@ static void update_derived_call_state() {
   s_st.call_state = next;
 }
 
-static uint16_t ring_used(const TinyRing* r) {
+static uint16_t ring_used_locked(const TinyRing* r) {
   int d = (int)r->head - (int)r->tail;
   return (uint16_t)(d < 0 ? d + RING_CAP : d);
 }
 
 static void ring_push(TinyRing* r, const uint8_t* data, uint16_t len) {
+  portENTER_CRITICAL(&s_ring_mux);
   for (uint16_t i = 0; i < len; i++) {
-    if (ring_used(r) >= r->cap) {
+    if (ring_used_locked(r) >= r->cap) {
       r->tail = (uint16_t)((r->tail + 1) % RING_CAP);
       s_st.overruns++;
     }
     r->buf[r->head] = data[i];
     r->head = (uint16_t)((r->head + 1) % RING_CAP);
   }
+  portEXIT_CRITICAL(&s_ring_mux);
 }
 
 static uint16_t ring_pop(TinyRing* r, uint8_t* out, uint16_t len) {
   uint16_t got = 0;
+  portENTER_CRITICAL(&s_ring_mux);
   while (got < len && r->tail != r->head) {
     out[got++] = r->buf[r->tail];
     r->tail = (uint16_t)((r->tail + 1) % RING_CAP);
   }
-  if (got < len) {
-    memset(out + got, 0, len - got);
-    s_st.underruns++;
-  }
+  if (got < len) s_st.underruns++;
+  portEXIT_CRITICAL(&s_ring_mux);
+  if (got < len) memset(out + got, 0, len - got);
   return got;
 }
 
-static void ring_flush(TinyRing* r) { r->head = r->tail = 0; }
+static void ring_flush(TinyRing* r) {
+  portENTER_CRITICAL(&s_ring_mux);
+  r->head = 0;
+  r->tail = 0;
+  portEXIT_CRITICAL(&s_ring_mux);
+}
 
 static void apply_amp_pins(AudioOutput out, bool powerOn) {
   if (!powerOn) {
@@ -190,7 +207,11 @@ static void i2s_start_channels(uint32_t sample_rate) {
   i2s_chan_config_t ccfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   ccfg.dma_desc_num  = 3;
   ccfg.dma_frame_num = (sample_rate >= 16000) ? 120 : 60;
-  if (i2s_new_channel(&ccfg, &s_tx_chan, &s_rx_chan) != ESP_OK) return;
+  if (i2s_new_channel(&ccfg, &s_tx_chan, &s_rx_chan) != ESP_OK) {
+    s_tx_chan = nullptr;
+    s_rx_chan = nullptr;
+    return;
+  }
 
   i2s_std_config_t std = {
       .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
@@ -204,10 +225,14 @@ static void i2s_start_channels(uint32_t sample_rate) {
           .invert_flags = {false, false, false},
       },
   };
-  i2s_channel_init_std_mode(s_tx_chan, &std);
-  i2s_channel_init_std_mode(s_rx_chan, &std);
-  i2s_channel_enable(s_tx_chan);
-  i2s_channel_enable(s_rx_chan);
+  if (i2s_channel_init_std_mode(s_tx_chan, &std) != ESP_OK ||
+      i2s_channel_init_std_mode(s_rx_chan, &std) != ESP_OK ||
+      i2s_channel_enable(s_tx_chan) != ESP_OK ||
+      i2s_channel_enable(s_rx_chan) != ESP_OK) {
+    Serial.println("[hfp] I2S init/enable failed");
+    i2s_stop_channels();
+    return;
+  }
   s_i2s_active = true;
 }
 
@@ -233,24 +258,39 @@ static void audio_rt_task(void* arg) {
 
   for (;;) {
     // Handle Voice Memo start/stop commands cleanly inside audio task
+    MemoCmd cmd = MEMO_CMD_NONE;
+    char reqPath[64] = "";
+    portENTER_CRITICAL(&s_memo_mux);
     if (s_memo_cmd != MEMO_CMD_NONE) {
-      const MemoCmd cmd = s_memo_cmd;
+      cmd = s_memo_cmd;
       s_memo_cmd = MEMO_CMD_NONE;
+      strncpy(reqPath, s_memo_req_path, sizeof(reqPath) - 1);
+      reqPath[sizeof(reqPath) - 1] = '\0';
+    }
+    portEXIT_CRITICAL(&s_memo_mux);
+
+    if (cmd != MEMO_CMD_NONE) {
       memo_close_internal();
       if (cmd == MEMO_CMD_REC && s_st.call_state == CALL_IDLE && sd_ready()) {
-        if (!SD.exists("/memos")) SD.mkdir("/memos");
-        s_memo_file = SD.open(s_memo_req_path, FILE_WRITE);
-        if (s_memo_file) {
-          writeWavHeader(s_memo_file, 8000, 0);
-          s_memo_data_bytes = 0;
-          s_memo_chunk_pos = 0;
-          s_memo_start_ms = hfp_now_ms();
-          s_memo_rec = true;
-          s_want_rate = 8000;
-          s_reconfig_req = true;
+        s_memo_chunk = reinterpret_cast<int16_t*>(malloc(MEMO_CHUNK_SAMPLES * sizeof(int16_t)));
+        if (s_memo_chunk) {
+          if (!SD.exists("/memos")) SD.mkdir("/memos");
+          s_memo_file = SD.open(reqPath, FILE_WRITE);
+          if (s_memo_file) {
+            writeWavHeader(s_memo_file, 8000, 0);
+            s_memo_data_bytes = 0;
+            s_memo_chunk_pos = 0;
+            s_memo_start_ms = hfp_now_ms();
+            s_memo_rec = true;
+            s_want_rate = 8000;
+            s_reconfig_req = true;
+          } else {
+            free(s_memo_chunk);
+            s_memo_chunk = nullptr;
+          }
         }
       } else if (cmd == MEMO_CMD_PLAY && s_st.call_state == CALL_IDLE && sd_ready()) {
-        s_memo_file = SD.open(s_memo_req_path, FILE_READ);
+        s_memo_file = SD.open(reqPath, FILE_READ);
         if (s_memo_file && s_memo_file.size() > 44) {
           s_memo_file.seek(44);
           s_memo_start_ms = hfp_now_ms();
@@ -285,6 +325,10 @@ static void audio_rt_task(void* arg) {
     if (!s_i2s_active || s_reconfig_req) {
       s_reconfig_req = false;
       i2s_start_channels(s_want_rate);
+      if (!s_i2s_active) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        continue;
+      }
     }
 
     // 1. One-shot test tone
@@ -335,6 +379,10 @@ static void audio_rt_task(void* arg) {
 
     // 3. Offline Voice Memo Recording (8 kHz 16-bit mono WAV)
     if (s_memo_rec) {
+      if (!sd_ready() || !s_memo_chunk || !s_memo_file) {
+        memo_close_internal();
+        continue;
+      }
       apply_amp_pins(s_st.output, false);
       size_t rx_got = 0;
       if (s_rx_chan) i2s_channel_read(s_rx_chan, mic32, 60 * sizeof(int32_t), &rx_got, pdMS_TO_TICKS(15));
@@ -347,10 +395,10 @@ static void audio_rt_task(void* arg) {
         int32_t av = v < 0 ? -v : v;
         if (av > peak) peak = av;
         s_memo_chunk[s_memo_chunk_pos++] = (int16_t)v;
-        if (s_memo_chunk_pos >= 512) {
-          if (s_memo_file) {
-            s_memo_file.write(reinterpret_cast<const uint8_t*>(s_memo_chunk), 512 * 2);
-            s_memo_data_bytes += 512 * 2;
+        if (s_memo_chunk_pos >= MEMO_CHUNK_SAMPLES) {
+          if (sd_ready() && s_memo_file) {
+            s_memo_file.write(reinterpret_cast<const uint8_t*>(s_memo_chunk), MEMO_CHUNK_SAMPLES * 2);
+            s_memo_data_bytes += MEMO_CHUNK_SAMPLES * 2;
           }
           s_memo_chunk_pos = 0;
         }
@@ -361,8 +409,12 @@ static void audio_rt_task(void* arg) {
 
     // 4. Offline Voice Memo Playback
     if (s_memo_play) {
+      if (!sd_ready() || !s_memo_file) {
+        memo_close_internal();
+        continue;
+      }
       apply_amp_pins(s_st.output, true);
-      const size_t got = s_memo_file ? s_memo_file.read(reinterpret_cast<uint8_t*>(spk16), 60 * 2) : 0;
+      const size_t got = s_memo_file.read(reinterpret_cast<uint8_t*>(spk16), 60 * 2);
       if (got == 0) {
         memo_close_internal();
         continue;
@@ -386,7 +438,8 @@ static void audio_rt_task(void* arg) {
     size_t rx_got = 0, tx_sent = 0;
 
     if (s_rx_chan) i2s_channel_read(s_rx_chan, mic32, bytes32, &rx_got, pdMS_TO_TICKS(15));
-    const int got_samples = (int)(rx_got / 4);
+    int got_samples = (int)(rx_got / 4);
+    if (got_samples > samples) got_samples = samples;
 
     int32_t peak = 0;
     const bool far_duck = (s_st.output == AUDIO_OUT_SPEAKER && hfp_now_ms() < s_far_end_hold_ms);
@@ -403,10 +456,13 @@ static void audio_rt_task(void* arg) {
     s_st.mic_level = (peak > 8000) ? 3 : ((peak > 2500) ? 2 : ((peak > 600) ? 1 : 0));
 
     if (s_st.loopback_active) {
-      memcpy(spk16, mic16, got_samples * 2);
+      if (got_samples > 0) memcpy(spk16, mic16, (size_t)got_samples * 2);
+      if (got_samples < samples) memset(spk16 + got_samples, 0, (size_t)(samples - got_samples) * 2);
     } else {
-      ring_push(&s_tx_ring, reinterpret_cast<const uint8_t*>(mic16), (uint16_t)(got_samples * 2));
-      esp_hf_client_outgoing_data_ready();
+      if (got_samples > 0) {
+        ring_push(&s_tx_ring, reinterpret_cast<const uint8_t*>(mic16), (uint16_t)(got_samples * 2));
+        esp_hf_client_outgoing_data_ready();
+      }
       ring_pop(&s_rx_ring, reinterpret_cast<uint8_t*>(spk16), bytes16);
     }
 
@@ -440,6 +496,8 @@ static void hf_client_cb(esp_hf_client_cb_event_t ev, esp_hf_client_cb_param_t* 
       if (s_st.bt_connected) save_last_bda(p->conn_stat.remote_bda);
       else {
         s_st.audio_connected = false;
+        s_st.phone_name[0] = '\0';
+        s_st.caller_num[0] = '\0';
         s_cind_call = false;
         s_cind_setup = 0;
         update_derived_call_state();
@@ -510,7 +568,8 @@ void hfp_init() {
   if (PIN_SPK_SD >= 0) { gpio_set_direction((gpio_num_t)PIN_SPK_SD, GPIO_MODE_OUTPUT); gpio_set_level((gpio_num_t)PIN_SPK_SD, 0); }
   if (PIN_EAR_SD >= 0) { gpio_set_direction((gpio_num_t)PIN_EAR_SD, GPIO_MODE_OUTPUT); gpio_set_level((gpio_num_t)PIN_EAR_SD, 0); }
 
-  esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+  // Note: esp_bt_controller_mem_release(ESP_BT_MODE_BLE) is called once early in setup()
+  // via settings_releaseBluetoothRam() before controller init.
   esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
   esp_err_t err = ESP_OK;
   if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
@@ -530,6 +589,10 @@ void hfp_init() {
     if (err != ESP_OK) Serial.printf("[hfp] bluedroid_enable err=%d\n", (int)err);
   }
 
+  esp_bt_sp_param_t param_type = ESP_BT_SP_IOCAP_MODE;
+  esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_IO;
+  esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t));
+
   esp_bt_gap_set_device_name(BT_DEVICE_NAME);
   esp_bt_gap_register_callback(gap_cb);
   esp_hf_client_register_callback(hf_client_cb);
@@ -540,8 +603,11 @@ void hfp_init() {
   uint8_t lastBda[6];
   if (load_last_bda(lastBda)) esp_hf_client_connect(lastBda);
 
-  xTaskCreatePinnedToCore(audio_rt_task, "hfp_aud", 4096, nullptr, configMAX_PRIORITIES - 2, nullptr, 0);
-  Serial.println("[hfp] Bluetooth Classic HFP + Audio ready");
+  if (xTaskCreatePinnedToCore(audio_rt_task, "hfp_aud", 6144, nullptr, configMAX_PRIORITIES - 2, nullptr, 0) != pdPASS) {
+    Serial.println("[hfp] FAILED to create audio_rt_task");
+  } else {
+    Serial.println("[hfp] Bluetooth Classic HFP + Audio ready");
+  }
 #endif
 }
 
@@ -552,34 +618,36 @@ void hfp_dial(const char* num) {
   strncpy(s_st.caller_num, num, sizeof(s_st.caller_num) - 1);
   s_st.caller_num[sizeof(s_st.caller_num) - 1] = '\0';
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
-  esp_hf_client_dial(num);
+  if (s_st.bt_connected) esp_hf_client_dial(num);
 #endif
 }
 
 void hfp_redial()      {
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
-  esp_hf_client_dial(nullptr);
+  if (s_st.bt_connected) esp_hf_client_dial(nullptr);
 #endif
 }
 void hfp_answer()      {
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
-  esp_hf_client_answer_call();
+  if (s_st.bt_connected) esp_hf_client_answer_call();
 #endif
 }
 void hfp_hangup()      {
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
-  esp_hf_client_reject_call();
+  if (s_st.bt_connected) esp_hf_client_reject_call();
 #endif
 }
 void hfp_toggle_hold() {
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
-  esp_hf_client_send_chld_cmd(ESP_HF_CHLD_TYPE_HOLD_ACC, 0);
-  s_st.call_held = !s_st.call_held;
+  if (s_st.bt_connected) {
+    esp_hf_client_send_chld_cmd(ESP_HF_CHLD_TYPE_HOLD_ACC, 0);
+    s_st.call_held = !s_st.call_held;
+  }
 #endif
 }
 void hfp_send_dtmf(char ch) {
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
-  esp_hf_client_send_dtmf(ch);
+  if (s_st.bt_connected) esp_hf_client_send_dtmf(ch);
 #else
   (void)ch;
 #endif
@@ -593,7 +661,7 @@ void hfp_set_sos_siren(bool on)  { s_sos_siren  = on; }
 void hfp_set_volume(uint8_t v) {
   s_st.volume = v > 15 ? 15 : v;
 #if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
-  esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_SPK, s_st.volume);
+  if (s_st.bt_connected) esp_hf_client_volume_update(ESP_HF_VOLUME_CONTROL_TARGET_SPK, s_st.volume);
 #endif
 }
 
@@ -633,27 +701,52 @@ void hfp_play_test_tone(AudioOutput target) {
 
 bool hfp_memo_start_rec(const char* path) {
   if (!path || !path[0] || !sd_ready() || s_st.call_state != CALL_IDLE) return false;
+#if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
+  portENTER_CRITICAL(&s_memo_mux);
   strncpy(s_memo_req_path, path, sizeof(s_memo_req_path) - 1);
   s_memo_req_path[sizeof(s_memo_req_path) - 1] = '\0';
   s_memo_cmd = MEMO_CMD_REC;
+  portEXIT_CRITICAL(&s_memo_mux);
   return true;
+#else
+  return false;
+#endif
 }
 
-void hfp_memo_stop_rec()  { s_memo_cmd = MEMO_CMD_STOP; }
+void hfp_memo_stop_rec()  {
+#if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
+  portENTER_CRITICAL(&s_memo_mux);
+  s_memo_cmd = MEMO_CMD_STOP;
+  portEXIT_CRITICAL(&s_memo_mux);
+#endif
+}
 bool hfp_memo_is_rec()    { return s_memo_rec; }
 
 bool hfp_memo_start_play(const char* path) {
   if (!path || !path[0] || !sd_ready() || s_st.call_state != CALL_IDLE) return false;
+#if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
+  portENTER_CRITICAL(&s_memo_mux);
   strncpy(s_memo_req_path, path, sizeof(s_memo_req_path) - 1);
   s_memo_req_path[sizeof(s_memo_req_path) - 1] = '\0';
   s_memo_cmd = MEMO_CMD_PLAY;
+  portEXIT_CRITICAL(&s_memo_mux);
   return true;
+#else
+  return false;
+#endif
 }
 
-void hfp_memo_stop_play() { s_memo_cmd = MEMO_CMD_STOP; }
+void hfp_memo_stop_play() {
+#if defined(CONFIG_BT_HFP_CLIENT_ENABLE)
+  portENTER_CRITICAL(&s_memo_mux);
+  s_memo_cmd = MEMO_CMD_STOP;
+  portEXIT_CRITICAL(&s_memo_mux);
+#endif
+}
 bool hfp_memo_is_play()   { return s_memo_play; }
 
 uint32_t hfp_memo_elapsed_sec() {
   if (!s_memo_rec && !s_memo_play) return 0;
-  return (millis() - s_memo_start_ms) / 1000UL;
+  const int32_t d = (int32_t)(millis() - s_memo_start_ms);
+  return d > 0 ? (uint32_t)d / 1000UL : 0;
 }

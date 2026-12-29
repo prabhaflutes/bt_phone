@@ -45,7 +45,6 @@ static constexpr int16_t  LIST_Y = 46;
 
 static StoreApp  s_apps[APP_STORE_MAX_APPS];
 static uint8_t   s_n = 0;
-static uint8_t   s_buf[BUF_SIZE];
 static int16_t   s_sel = 0, s_top = 0;
 
 static bool      s_fetched = false;
@@ -75,8 +74,6 @@ static bool             s_bgUserReq = false;          // true when user pressed 
 static uint32_t         s_wifiUpAt = 0;
 static bool             s_prefetched = false;
 static uint32_t         s_bgAnimAt = 0;
-
-static char* jsonBuf() { return (char*)s_buf; }
 
 static void setBusy(uint8_t kind, const char* title, const char* msg, int pct) {
   s_busyKind = kind;
@@ -356,8 +353,9 @@ static void addApp(StoreApp& a) {
   s_apps[s_n++] = a;
 }
 
-static bool parseManifest(size_t len) {
-  Json j = {jsonBuf(), jsonBuf() + len};
+static bool parseManifest(const char* buf, size_t len) {
+  if (!buf) return false;
+  Json j = {buf, buf + len};
   s_n = 0;
   if (!jlit(j, '{')) return false;
   bool sawApps = false;
@@ -425,11 +423,15 @@ static bool loadCachedManifest() {
   if (!f || f.isDirectory()) { if (f) f.close(); return false; }
   const size_t sz = f.size();
   if (sz == 0 || sz >= BUF_SIZE) { f.close(); return false; }
-  const size_t r = f.read(s_buf, sz);
+  char* tmp = reinterpret_cast<char*>(malloc(sz + 1));
+  if (!tmp) { f.close(); return false; }
+  const size_t r = f.read(reinterpret_cast<uint8_t*>(tmp), sz);
   f.close();
-  if (r == 0) return false;
-  jsonBuf()[r] = '\0';
-  if (!parseManifest(r)) {
+  if (r == 0) { free(tmp); return false; }
+  tmp[r] = '\0';
+  const bool parsed = parseManifest(tmp, r);
+  free(tmp);
+  if (!parsed) {
     s_n = 0;
     return false;
   }
@@ -537,7 +539,13 @@ class FileSink : public Stream {
   bool     cancelled = false;
   bool     failed = false;
   int      lastPct = -2;
+  static constexpr size_t SINK_BUF = 2048;
+  uint8_t* buf = nullptr;
   char     label[24];
+
+  void initBuf() { if (!buf) buf = reinterpret_cast<uint8_t*>(malloc(SINK_BUF)); }
+  void freeBuf() { if (buf) { free(buf); buf = nullptr; } fill = 0; }
+  ~FileSink() { freeBuf(); }
 
   using Print::write;
   size_t write(uint8_t b) override { return write(&b, 1); }
@@ -547,14 +555,18 @@ class FileSink : public Stream {
     for (size_t i = 0; i < size && hdrFill < sizeof(hdr); i++) hdr[hdrFill++] = data[i];
     crc = crc32_update(crc, data, size);
 
-    size_t off = 0;
-    while (off < size) {                               // collect into 4 KB blocks: far fewer SD writes
-      size_t n = BUF_SIZE - fill;
-      if (n > size - off) n = size - off;
-      memcpy(s_buf + fill, data + off, n);
-      fill += n;
-      off += n;
-      if (fill == BUF_SIZE && !flushBuf()) { failed = true; return 0; }
+    if (!buf) {
+      if (f.write(data, size) != size) { failed = true; return 0; }
+    } else {
+      size_t off = 0;
+      while (off < size) {                               // collect into 2 KB blocks: far fewer SD writes
+        size_t n = SINK_BUF - fill;
+        if (n > size - off) n = size - off;
+        memcpy(buf + fill, data + off, n);
+        fill += n;
+        off += n;
+        if (fill == SINK_BUF && !flushBuf()) { failed = true; return 0; }
+      }
     }
     got += (uint32_t)size;
     updateProgress();
@@ -564,7 +576,8 @@ class FileSink : public Stream {
 
   bool flushBuf() {
     if (fill == 0) return true;
-    const size_t w = f.write(s_buf, fill);
+    if (!buf) { fill = 0; return false; }
+    const size_t w = f.write(buf, fill);
     const bool ok = (w == fill);
     fill = 0;
     return ok;
@@ -574,9 +587,9 @@ class FileSink : public Stream {
     const int pct = total ? (int)(((uint64_t)got * 100) / total) : -1;
     if (pct == lastPct) return;
     lastPct = pct;
-    char msg[40];
-    if (total) snprintf(msg, sizeof(msg), "%s  %lu/%lu KB", label, (unsigned long)(got >> 10), (unsigned long)(total >> 10));
-    else       snprintf(msg, sizeof(msg), "%s  %lu KB", label, (unsigned long)(got >> 10));
+    char msg[48];
+    if (total) snprintf(msg, sizeof(msg), "%.16s %lu/%lu KB", label, (unsigned long)(got >> 10), (unsigned long)(total >> 10));
+    else       snprintf(msg, sizeof(msg), "%.20s %lu KB", label, (unsigned long)(got >> 10));
     setBusy(2, "Downloading", msg, pct > 100 ? 100 : pct);
   }
 
@@ -652,6 +665,7 @@ static bool downloadApp(const StoreApp& a, char* err, size_t cap) {
           ui_copy(err, cap, "Size differs from manifest");
         } else {
           if (len > 0) sink.total = (uint32_t)len;
+          sink.initBuf();
           const int r = http.writeToStream(&sink);
           if (sink.cancelled)      ui_copy(err, cap, "Cancelled");
           else if (sink.failed)    ui_copy(err, cap, "SD write error");
@@ -664,6 +678,7 @@ static bool downloadApp(const StoreApp& a, char* err, size_t cap) {
   }
 
   if (ok && !sink.flushBuf()) { ok = false; ui_copy(err, cap, "SD write error"); }
+  sink.freeBuf();
   sink.f.close();
 
   if (ok) {                                             // verify before the file may become a .bin
@@ -786,19 +801,17 @@ bool store_bgTick(uint32_t now, bool allowPrefetch) {
   // 1) Process finished Core 0 background manifest fetch on Core 1 (100% thread-safe SD/UI)
   if (s_bgState == BG_OK) {
     s_bgState = BG_IDLE;
-    if (s_bgBuf) {
-      memcpy(s_buf, s_bgBuf, s_bgLen);
-      free(s_bgBuf);
-      s_bgBuf = nullptr;
-    } else {
-      s_bgLen = 0;
-    }
-    jsonBuf()[s_bgLen] = '\0';
-    if (parseManifest(s_bgLen)) {
+    char* mbuf = s_bgBuf;
+    s_bgBuf = nullptr;
+    size_t mlen = s_bgLen;
+    if (mbuf && mlen >= BUF_SIZE) mlen = BUF_SIZE - 1;
+    if (mbuf) mbuf[mlen] = '\0';
+    const bool parsed = mbuf ? parseManifest(mbuf, mlen) : false;
+    if (parsed) {
       s_err[0] = '\0';
       s_fetched = true;
       s_fetchedAt = millis();
-      saveCachedManifest(s_buf, s_bgLen);
+      saveCachedManifest(reinterpret_cast<const uint8_t*>(mbuf), mlen);
       refreshStatuses();
       fixScroll();
       if (s_bgUserReq) {
@@ -818,6 +831,7 @@ bool store_bgTick(uint32_t now, bool allowPrefetch) {
       ui_copy(s_err, sizeof(s_err), "Bad manifest format");
       if (s_bgUserReq) ui_toast(s_err, Theme::ERR, 3000);
     }
+    if (mbuf) free(mbuf);
     s_bgUserReq = false;
     return true;
   }

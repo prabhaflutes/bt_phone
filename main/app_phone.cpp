@@ -162,26 +162,43 @@ static void pushRecent(const char* num, uint8_t dir, uint16_t durSec) {
 }
 
 
+static char s_speedDial[8][24];
+static bool s_sdLoaded = false;
+
+static void loadSpeedDialCache() {
+  memset(s_speedDial, 0, sizeof(s_speedDial));
+  Preferences p;
+  if (p.begin("baseos_sd", true)) {
+    for (uint8_t i = 0; i < 8; i++) {
+      char k[4] = {'k', (char)('2' + i), '\0', '\0'};
+      p.getString(k, s_speedDial[i], sizeof(s_speedDial[i]));
+      s_speedDial[i][sizeof(s_speedDial[i]) - 1] = '\0';
+    }
+    p.end();
+  }
+  s_sdLoaded = true;
+}
+
 bool phone_speedDialGet(char keyDigit, char* out, size_t cap) {
   if (!out || cap == 0) return false;
   out[0] = '\0';
   if (keyDigit < '2' || keyDigit > '9') return false;
-  Preferences p;
-  bool ok = false;
-  if (p.begin("baseos_sd", true)) {
-    char k[4] = {'k', keyDigit, '\0', '\0'};
-    ok = (p.getString(k, out, cap) > 0);
-    p.end();
-  }
-  return ok && out[0] != '\0';
+  if (!s_sdLoaded) loadSpeedDialCache();
+  const char* s = s_speedDial[keyDigit - '2'];
+  if (!s[0]) return false;
+  ui_copy(out, cap, s);
+  return true;
 }
 
 void phone_speedDialSet(char keyDigit, const char* number) {
   if (keyDigit < '2' || keyDigit > '9') return;
+  const uint8_t idx = (uint8_t)(keyDigit - '2');
+  ui_copy(s_speedDial[idx], sizeof(s_speedDial[idx]), (number && number[0]) ? number : "");
+  s_sdLoaded = true;
   Preferences p;
   if (p.begin("baseos_sd", false)) {
     char k[4] = {'k', keyDigit, '\0', '\0'};
-    if (number && number[0]) p.putString(k, number);
+    if (s_speedDial[idx][0]) p.putString(k, s_speedDial[idx]);
     else p.remove(k);
     p.end();
   }
@@ -224,6 +241,7 @@ void phone_init() {
   s_dtmf[0] = '\0';
   s_callerName[0] = '\0';
   s_lastNumResolved[0] = '\0';
+  loadSpeedDialCache();
   loadRecentsFromSd();
 }
 
@@ -277,7 +295,8 @@ bool phone_bgTick(uint32_t now) {
     if (st.call_state == CALL_IDLE) {
       const char* num = st.caller_num[0] ? st.caller_num : "Unknown";
       if (s_prevState == CALL_ACTIVE) {
-        const uint16_t dur = (uint16_t)((now - st.call_start_ms) / 1000UL);
+        const int32_t dms = (int32_t)(now - st.call_start_ms);
+        const uint16_t dur = (dms > 0) ? (uint16_t)((uint32_t)dms / 1000UL) : 0;
         pushRecent(num, s_callWasOutgoing ? 1 : 0, dur);
       } else if (s_prevState == CALL_OUTGOING) {
         pushRecent(num, 1, 0);
@@ -318,7 +337,8 @@ bool phone_bgTick(uint32_t now) {
 
   // Keep Status Bar Center updated with live green call timer pill when a call is active!
   if (st.call_state == CALL_ACTIVE) {
-    const uint32_t sec = (now - st.call_start_ms) / 1000UL;
+    const int32_t dms = (int32_t)(now - st.call_start_ms);
+    const uint32_t sec = (dms > 0) ? ((uint32_t)dms / 1000UL) : 0;
     char tb[14];
     snprintf(tb, sizeof(tb), "CALL %02lu:%02lu", (unsigned long)(sec / 60), (unsigned long)(sec % 60));
     ui_setStatusCenter(tb, st.call_held ? Theme::WARN : Theme::OK);
@@ -346,7 +366,8 @@ bool phone_liveCardInfo(char* titleOut, size_t tCap, char* subOut, size_t sCap, 
   if (st.call_state == CALL_IDLE) return false;
   ui_copy(titleOut, tCap, st.caller_num[0] ? resolveCallerDisplay(st.caller_num) : "Active call");
   if (st.call_state == CALL_ACTIVE) {
-    const uint32_t sec = (millis() - st.call_start_ms) / 1000UL;
+    const int32_t dms = (int32_t)(millis() - st.call_start_ms);
+    const uint32_t sec = (dms > 0) ? ((uint32_t)dms / 1000UL) : 0;
     snprintf(subOut, sCap, "%s %02lu:%02lu  %s", st.call_held ? "Held" : "On call",
              (unsigned long)(sec / 60), (unsigned long)(sec % 60),
              st.output == AUDIO_OUT_SPEAKER ? "Speaker" : "Earpiece");
@@ -537,7 +558,8 @@ void phone_draw(StripCanvas& c) {
     // Live timer + Earpiece/Speaker pill
     char tm[14] = "Calling..";
     if (st.call_state == CALL_ACTIVE) {
-      const uint32_t sec = (millis() - st.call_start_ms) / 1000UL;
+      const int32_t dms = (int32_t)(millis() - st.call_start_ms);
+      const uint32_t sec = (dms > 0) ? ((uint32_t)dms / 1000UL) : 0;
       snprintf(tm, sizeof(tm), "%02lu:%02lu", (unsigned long)(sec / 60), (unsigned long)(sec % 60));
     }
     ui_label(c, 10, 94, Theme::TEXT, tm, true);
